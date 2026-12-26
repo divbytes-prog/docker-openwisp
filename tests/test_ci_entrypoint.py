@@ -1,9 +1,11 @@
 """Check the restricted test entry point without starting containers."""
 
 import io
+import json
 import os
 import runpy
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,21 @@ ROOT = Path(__file__).resolve().parent.parent
 
 @patch.dict(os.environ, {"TEST_LABELS": ""})
 class CiEntrypointTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.config = Path(directory) / "config.json"
+        self.config.write_text(
+            json.dumps(
+                {
+                    "app_url": "https://127.0.0.1",
+                    "api_url": "https://127.0.0.1",
+                }
+            )
+        )
+        self.enterContext(
+            patch.dict(os.environ, {"OPENWISP_TEST_CONFIG": str(self.config)})
+        )
+
     def run_script(self, *arguments, status=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -91,7 +108,57 @@ class CiEntrypointTests(unittest.TestCase):
             ],
         )
 
-    def test_focused_ci_test_uses_entry_point(self):
+    @patch("socket.getaddrinfo", side_effect=socket.gaierror)
+    def test_unresolvable_test_hostname_stops_integration_tests(self, resolve):
+        self.config.write_text(
+            json.dumps(
+                {
+                    "app_url": "https://dashboard.example.test",
+                    "api_url": "https://api.example.test",
+                }
+            )
+        )
+        for arguments in ([], ["Test0Preconditions.test_wait_for_services"]):
+            with self.subTest(arguments=arguments):
+                with (
+                    patch.object(sys, "argv", ["runtests", *arguments]),
+                    patch("subprocess.call", return_value=0) as call,
+                    patch("os.execvp") as execute,
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    runpy.run_path(str(ROOT / "runtests"), run_name="__main__")
+                self.assertEqual(result.exception.code, 1)
+                self.assertIn("dashboard.example.test", stderr.getvalue())
+                self.assertIn("api.example.test", stderr.getvalue())
+                self.assertIn("hosts file", stderr.getvalue())
+                call.assert_not_called()
+                execute.assert_not_called()
+        self.assertEqual(resolve.call_count, 4)
+
+    @patch("socket.getaddrinfo", return_value=[])
+    def test_resolvable_custom_hostnames(self, resolve):
+        self.config.write_text(
+            json.dumps(
+                {
+                    "app_url": "https://dashboard.example.test:8443",
+                    "api_url": "https://api.example.test:8443",
+                }
+            )
+        )
+        with patch.object(sys, "argv", ["runtests"]):
+            with patch("subprocess.call", return_value=0) as call:
+                with self.assertRaises(SystemExit) as result:
+                    runpy.run_path(str(ROOT / "runtests"), run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(
+            [item.args for item in resolve.call_args_list],
+            [("dashboard.example.test", None), ("api.example.test", None)],
+        )
+        self.assertEqual(call.call_count, 2)
+
+    @patch("socket.getaddrinfo", side_effect=socket.gaierror)
+    def test_focused_ci_test_uses_entry_point(self, resolve):
         for name in ("test_ci_installer.py", "test_ci_apt_cache.py"):
             with self.subTest(name=name):
                 with patch.object(sys, "argv", ["runtests", f"tests/{name}"]):
@@ -111,6 +178,8 @@ class CiEntrypointTests(unittest.TestCase):
                         name,
                     ],
                 )
+
+        resolve.assert_not_called()
 
     def test_extra_test_failure_is_reported(self):
         with patch.object(sys, "argv", ["runtests"]):

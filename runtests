@@ -2,16 +2,58 @@
 """Run integration tests against an already running Compose stack."""
 
 import ast
+import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from openwisp_utils.test.runner import (
     TEST_CLASS_LABEL_PATTERN,
     InvalidTestArgument,
     parse_test_arguments,
 )
+
+
+def check_hostnames():
+    config_path = Path(
+        os.environ.get(
+            "OPENWISP_TEST_CONFIG",
+            Path(__file__).resolve().parent / "tests" / "config.json",
+        )
+    )
+    try:
+        config = json.loads(config_path.read_text())
+        urls = [config[key] for key in ("app_url", "api_url")]
+        if not all(isinstance(url, str) for url in urls):
+            raise ValueError("Invalid URL")
+        hostnames = [urlsplit(url).hostname for url in urls]
+        if not all(hostnames):
+            raise ValueError("Missing hostname")
+    except (OSError, KeyError, TypeError, ValueError):
+        print(
+            f"Cannot read valid app_url and api_url from {config_path}.",
+            file=sys.stderr,
+        )
+        return False
+
+    unresolved = []
+    for hostname in dict.fromkeys(hostnames):
+        try:
+            socket.getaddrinfo(hostname, None)
+        except socket.gaierror:
+            unresolved.append(hostname)
+    if unresolved:
+        print(
+            f"Cannot resolve test hostnames: {', '.join(unresolved)}. "
+            "Check DNS or your local hosts file. For a local deployment, "
+            "see the developer documentation's hosts-file setup instructions.",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def main():
@@ -51,6 +93,9 @@ def main():
             if any(label not in classes for label in labels):
                 print("Unsupported test argument: non-test class", file=sys.stderr)
                 return 2
+        if not check_hostnames():
+            return 1
+        if labels:
             os.execvp(
                 "make",
                 ["make", "develop-pythontests", f"TEST_LABELS={' '.join(arguments)}"],
